@@ -84,7 +84,7 @@ func syncDocsSnapshot(repoRoot, tree string, candidates []string) (string, []str
 			continue
 		}
 		meta, rel := strings.Fields(rec[:tab]), rec[tab+1:]
-		if len(meta) != 3 || meta[1] != "blob" || !wantDocPath(rel, candidates) {
+		if len(meta) != 3 || meta[1] != "blob" || !regularMode(meta[0]) || !safeRel(rel) || !wantDocPath(rel, candidates) {
 			continue
 		}
 		want[rel] = meta[2]
@@ -103,7 +103,7 @@ func syncDocsSnapshot(repoRoot, tree string, candidates []string) (string, []str
 		if strings.HasPrefix(rel, "#") {
 			continue
 		}
-		if _, ok := want[rel]; !ok {
+		if _, ok := want[rel]; !ok && safeRel(rel) {
 			os.Remove(filepath.Join(root, rel))
 		}
 	}
@@ -154,12 +154,38 @@ func writeBlobs(repoRoot, root string, ids map[string]string, rels []string) err
 			cmd.Wait()
 			return fmt.Errorf("cat-file %s: %w", rel, err)
 		}
+		if !safeRel(rel) {
+			continue // filtered in syncDocsSnapshot; never write outside root
+		}
 		if err := writeFileAtomic(filepath.Join(root, rel), data[:size]); err != nil {
 			cmd.Wait()
 			return err
 		}
 	}
 	return cmd.Wait()
+}
+
+// safeRel reports whether rel is a plain relative path that stays under the
+// snapshot root and cannot break a manifest line. The tree comes from a remote,
+// so a crafted path ("../x", "a\n../../x") must never reach a write or remove.
+func safeRel(rel string) bool {
+	if rel == "" || strings.ContainsAny(rel, "\x00\n\r\t\\") || filepath.IsAbs(rel) {
+		return false
+	}
+	if filepath.Clean(rel) != rel || filepath.ToSlash(rel) != rel {
+		return false
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == ".." || part == "." || part == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// regularMode accepts only plain file blobs, never symlinks (120000).
+func regularMode(mode string) bool {
+	return mode == "100644" || mode == "100755"
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -180,7 +206,7 @@ func readManifest(root string) map[string]string {
 		return m
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		if k, v, ok := strings.Cut(line, "\t"); ok {
+		if k, v, ok := strings.Cut(line, "\t"); ok && (k == "#tree" || safeRel(k)) {
 			m[k] = v
 		}
 	}

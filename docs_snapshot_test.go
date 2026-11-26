@@ -100,3 +100,35 @@ func hasDir(dirs []string, want string) bool {
 	}
 	return false
 }
+
+// The tree comes from a remote, so no path in it may write or delete outside
+// the snapshot root or forge a manifest line.
+func TestSafeRel(t *testing.T) {
+	for _, rel := range []string{"docs/plans/a.md", "README.md", "a/b/CLAUDE.md"} {
+		if !safeRel(rel) {
+			t.Errorf("safeRel(%q) = false, want true", rel)
+		}
+	}
+	for _, rel := range []string{"", "../x.md", "a/../../x.md", "/etc/x.md", "a\n../../x.md",
+		"a\tb.md", "a//b.md", "./a.md", "a/./b.md", "a\\b.md", "a\x00.md", "a/..", "docs/"} {
+		if safeRel(rel) {
+			t.Errorf("safeRel(%q) = true, want false", rel)
+		}
+	}
+	if regularMode("120000") || !regularMode("100644") {
+		t.Error("regularMode must accept 100644 and reject symlinks")
+	}
+}
+
+// A forged manifest key must never be removed.
+func TestReadManifestDropsUnsafeKeys(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, snapshotManifest), "../../victim.md\tabc\nok.md\tdef\n#tree\tt\n")
+	m := readManifest(root)
+	if _, ok := m["../../victim.md"]; ok {
+		t.Error("unsafe manifest key kept")
+	}
+	if m["ok.md"] != "def" || m["#tree"] != "t" {
+		t.Errorf("safe keys lost: %v", m)
+	}
+}
