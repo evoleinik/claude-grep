@@ -91,7 +91,7 @@ func staleDays(docISO, refISO string) (int, bool) {
 }
 
 func runStaleDocs(cwd string, jsonOut bool) int {
-	repoRoot, dirs, ok := discoverDocsDir(cwd)
+	repoRoot, dirs, ok := discoverDocsWorkTree(cwd)
 	if !ok || len(dirs) == 0 {
 		fmt.Fprintf(os.Stderr, "no curated docs in %s (no learnings//docs/ dir, README.md, CLAUDE.md, or MEMORY.md)\n", cwd)
 		return 2

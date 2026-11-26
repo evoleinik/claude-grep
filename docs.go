@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -16,11 +17,24 @@ type DocChunk struct {
 	Line    int // 1-based line of the section's heading (1 for the intro chunk)
 }
 
-// discoverDocsDir resolves the cwd repo and its curated-doc dirs.
-// Canonicalizes a linked worktree to its main checkout (like the session scope):
-// curated docs are a near-identical branch copy, so all worktrees share ONE docs
-// index instead of each paying a cold from-scratch rebuild on first query.
+// discoverDocsDir resolves the cwd repo and its curated-doc dirs, as committed
+// on the remote default branch (see docs_snapshot.go). The returned root is the
+// snapshot dir then; it falls back to the main checkout's working tree when no
+// remote ref resolves or the snapshot cannot be written.
 func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
+	return discoverDocs(cwd, true)
+}
+
+// discoverDocsWorkTree is discoverDocsDir over the main checkout's working tree.
+// The staleness check needs it: it runs git log and stats code paths in the repo.
+func discoverDocsWorkTree(cwd string) (repoRoot string, dirs []string, ok bool) {
+	return discoverDocs(cwd, false)
+}
+
+// Canonicalizes a linked worktree to its main checkout (like the session scope):
+// all worktrees share ONE docs index instead of each paying a cold from-scratch
+// rebuild on first query.
+func discoverDocs(cwd string, snapshot bool) (repoRoot string, dirs []string, ok bool) {
 	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return "", nil, false
@@ -47,8 +61,22 @@ func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
 		candidates = []string{"learnings", "docs"}
 	}
 
+	base := repoRoot
+	var snapRels []string
+	if snapshot {
+		if tree, ok := resolveDocsTree(repoRoot); ok {
+			want := candidates
+			if !envSet {
+				want = append(append([]string{}, candidates...), decisionDocDirs...)
+			}
+			if root, rels, err := syncDocsSnapshot(repoRoot, tree, want); err == nil {
+				base, snapRels = root, rels
+			}
+		}
+	}
+
 	for _, rel := range candidates {
-		abs := filepath.Join(repoRoot, rel)
+		abs := filepath.Join(base, rel)
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			dirs = append(dirs, abs)
 			if !envSet {
@@ -62,7 +90,7 @@ func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
 	// (airshelf: 924 files in these three folders, 2026-11-26).
 	if !envSet {
 		for _, rel := range decisionDocDirs {
-			abs := filepath.Join(repoRoot, rel)
+			abs := filepath.Join(base, rel)
 			if pathUnderAny(abs, dirs) {
 				continue
 			}
@@ -71,31 +99,41 @@ func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
 			}
 		}
 	}
-	// In default mode, also fold in the repo's git-tracked README/CLAUDE/MEMORY
+	// In default mode, also fold in the repo's tracked README/CLAUDE/MEMORY
 	// files — they hold curated knowledge agents expect to be searchable. Skipped
 	// when CLAUDE_GREP_DOCS is set (that's an explicit, literal override).
 	if !envSet {
-		dirs = append(dirs, trackedDocFiles(repoRoot, dirs)...)
+		rels := snapRels
+		if base == repoRoot {
+			rels = gitTrackedMarkdown(repoRoot)
+		}
+		dirs = append(dirs, trackedDocFiles(base, rels, dirs)...)
 	}
-	return repoRoot, dirs, len(dirs) > 0
+	return base, dirs, len(dirs) > 0
 }
 
 // decisionDocDirs are the dated decision folders (research notes, plans, ADRs,
 // strategy) indexed alongside learnings/ in default mode.
 var decisionDocDirs = []string{"docs/research", "docs/plans", "docs/strategy"}
 
-// trackedDocFiles returns absolute paths of git-tracked README.md / CLAUDE.md /
-// MEMORY.md files at any depth, excluding any that live under one of the already-
-// included dirs. A copy inside learnings/ or docs/ is a table-of-contents we
-// deliberately skip (see isIndexDoc); the root/nested originals are real content.
+// gitTrackedMarkdown lists the working tree's git-tracked *.md paths.
 // git-tracked means node_modules and gitignored paths are excluded for free.
-func trackedDocFiles(repoRoot string, excludeDirs []string) []string {
+func gitTrackedMarkdown(repoRoot string) []string {
 	out, err := exec.Command("git", "-C", repoRoot, "ls-files", "-z", "--", "*.md").Output()
 	if err != nil {
 		return nil
 	}
+	return strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
+}
+
+// trackedDocFiles returns absolute paths of README.md / CLAUDE.md / MEMORY.md
+// files among rels (paths relative to base), excluding any that live under one
+// of the already-included dirs. A copy inside learnings/ or docs/ is a
+// table-of-contents we deliberately skip (see isIndexDoc); the root/nested
+// originals are real content.
+func trackedDocFiles(base string, rels []string, excludeDirs []string) []string {
 	var files []string
-	for _, rel := range strings.Split(strings.TrimRight(string(out), "\x00"), "\x00") {
+	for _, rel := range rels {
 		if rel == "" {
 			continue
 		}
@@ -104,11 +142,12 @@ func trackedDocFiles(repoRoot string, excludeDirs []string) []string {
 		default:
 			continue
 		}
-		abs := filepath.Join(repoRoot, rel)
+		abs := filepath.Join(base, rel)
 		if !pathUnderAny(abs, excludeDirs) {
 			files = append(files, abs)
 		}
 	}
+	sort.Strings(files)
 	return files
 }
 
@@ -292,6 +331,15 @@ func refreshDocsIndex(repoRoot string, dirs []string, embedFn func(string) ([]fl
 			changed = true
 			return nil
 		})
+	}
+	// Drop files that are gone (deleted upstream, removed from the snapshot), or
+	// their stale sections keep ranking forever.
+	for path := range idx.Files {
+		if _, err := os.Stat(path); err != nil {
+			idx.Entries = removeEntriesForFile(idx.Entries, path)
+			delete(idx.Files, path)
+			changed = true
+		}
 	}
 	if changed {
 		return saveDocsIndex(repoRoot, idx)

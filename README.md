@@ -195,7 +195,16 @@ Docs come from the current repo (`learnings/` then `docs/`, or set
 `CLAUDE_GREP_DOCS=dir1:dir2`) and ignore `-d`/`-a`. The default mode also includes
 every git-tracked `README.md`, `CLAUDE.md`, and `MEMORY.md` at any depth (`git ls-files`
 skips `node_modules` and gitignored paths). A `README.md`/`MEMORY.md` *inside*
-`learnings/`/`docs/` is treated as a table-of-contents and excluded.
+`learnings/`/`docs/` is treated as a table-of-contents and excluded. The default mode
+also adds the dated decision folders `docs/research/`, `docs/plans/` and `docs/strategy/`.
+
+Docs are read **as committed on the remote default branch** (`origin/HEAD`, else
+`origin/main` or `origin/master`), not from the main checkout's working tree, which can
+drift weeks behind. They are mirrored into `~/.claude/search-index/docs-snapshot/`, and only
+files whose blob changed are rewritten, so the index re-embeds just those. Freshness follows
+your last `git fetch`. With no remote ref the working tree is used, as before.
+`--stale-docs` still reads the working tree, because it compares docs against code there.
+Result paths point into the snapshot, so open them to read and edit the repo's copy instead.
 
 `-s` fuses a dense (embedding) lane with a BM25 keyword lane via reciprocal-rank
 fusion — dense wins natural-language queries, keyword wins exact-term/identifier
