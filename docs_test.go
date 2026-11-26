@@ -62,6 +62,22 @@ func TestDiscoverDocsDir(t *testing.T) {
 		t.Fatalf("want [learnings], got %v", dirs)
 	}
 
+	// Default also indexes the dated decision folders next to learnings/.
+	for _, d := range []string{"docs/research", "docs/plans", "docs/strategy"} {
+		os.MkdirAll(filepath.Join(root, d), 0755)
+	}
+	_, dirs, _ = discoverDocsDir(root)
+	var got []string
+	for _, d := range dirs {
+		if rel, err := filepath.Rel(resolveSymlinks(root), d); err == nil {
+			got = append(got, rel)
+		}
+	}
+	want := []string{"learnings", "docs/research", "docs/plans", "docs/strategy"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("want %v, got %v", want, got)
+	}
+
 	// Env override
 	t.Setenv("CLAUDE_GREP_DOCS", "docs")
 	_, dirs, _ = discoverDocsDir(root)

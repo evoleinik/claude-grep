@@ -56,6 +56,21 @@ func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
 			}
 		}
 	}
+	// In default mode, also index the dated decision folders. A research note,
+	// plan or strategy doc is the record a later decision should start from, and
+	// "learnings beats docs" left all of them unsearchable in a repo with both
+	// (airshelf: 924 files in these three folders, 2026-11-26).
+	if !envSet {
+		for _, rel := range decisionDocDirs {
+			abs := filepath.Join(repoRoot, rel)
+			if pathUnderAny(abs, dirs) {
+				continue
+			}
+			if info, err := os.Stat(abs); err == nil && info.IsDir() {
+				dirs = append(dirs, abs)
+			}
+		}
+	}
 	// In default mode, also fold in the repo's git-tracked README/CLAUDE/MEMORY
 	// files — they hold curated knowledge agents expect to be searchable. Skipped
 	// when CLAUDE_GREP_DOCS is set (that's an explicit, literal override).
@@ -64,6 +79,10 @@ func discoverDocsDir(cwd string) (repoRoot string, dirs []string, ok bool) {
 	}
 	return repoRoot, dirs, len(dirs) > 0
 }
+
+// decisionDocDirs are the dated decision folders (research notes, plans, ADRs,
+// strategy) indexed alongside learnings/ in default mode.
+var decisionDocDirs = []string{"docs/research", "docs/plans", "docs/strategy"}
 
 // trackedDocFiles returns absolute paths of git-tracked README.md / CLAUDE.md /
 // MEMORY.md files at any depth, excluding any that live under one of the already-
