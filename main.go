@@ -49,7 +49,7 @@ func main() {
 	staleDocs := flag.Bool("stale-docs", false, "audit curated docs for code refs that changed after the doc (exit 1 if any)")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, `claude-grep — search Claude Code session history
+		fmt.Fprintf(os.Stderr, `claude-grep — search Claude Code and interactive Codex session history
 
 Usage:
   claude-grep [flags] <pattern>     regex search (default)
@@ -70,11 +70,11 @@ Flags:
   -B N          context messages before
   -A N          context messages after
   -s            semantic search (requires index)
-  --archived    also search projects whose transcripts were deleted (their
+  --archived    also search Claude projects whose transcripts were deleted (their
                 vectors come from 200-char previews, so they outrank live
                 full-text results — off by default for that reason)
   --json        JSON output
-  --index       build/update vector index
+  --index       build/update the Claude Code and Codex vector indexes
   --status      show index stats (with --index)
   --all         reindex everything (with --index)
   --usage       show usage stats (agent telemetry)
@@ -218,7 +218,7 @@ Exit codes:
 	hasExtraArgs := flag.NArg() > 1
 	if hasExtraArgs {
 		fmt.Fprintf(os.Stderr, "warning: extra arguments ignored: %s\n", strings.Join(flag.Args()[1:], " "))
-		fmt.Fprintf(os.Stderr, "  claude-grep searches ~/.claude/projects/ automatically\n")
+		fmt.Fprintf(os.Stderr, "  claude-grep searches ~/.claude/projects/ and Codex chats in ~/.codex-app/ automatically\n")
 		fmt.Fprintf(os.Stderr, "  use -a for all projects, -d N for age range\n")
 	}
 	// NOTE: with reorderArgs(), flags after the pattern are handled correctly.
@@ -481,7 +481,7 @@ func resolveSearchPath(allProjects bool) (string, error) {
 	substituted := false
 	if main, ok := mainRepoPath(cwd); ok {
 		mainPath := filepath.Join(base, encodePath(main))
-		if _, err := os.Stat(mainPath); err == nil {
+		if _, err := os.Stat(mainPath); err == nil || hasCodexSessions(mainPath) {
 			candidate = main
 			substituted = true
 		}
@@ -490,7 +490,7 @@ func resolveSearchPath(allProjects bool) (string, error) {
 	encoded := encodePath(candidate)
 	path := filepath.Join(base, encoded)
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	if _, err := os.Stat(path); os.IsNotExist(err) && !hasCodexSessions(path) {
 		return "", fmt.Errorf("no sessions for %s\ntry -a to search all projects", cwd)
 	}
 	if substituted {
@@ -583,11 +583,15 @@ func printNearMiss(pattern, searchPath string, opts SearchOpts) {
 
 	var found int
 	for _, f := range files {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		if re.Match(data) {
+		if isCodexPath(f) {
+			_, messages, _ := readCodex(f, false)
+			for _, m := range messages {
+				if re.MatchString(m.Text) {
+					found++
+					break
+				}
+			}
+		} else if data, err := os.ReadFile(f); err == nil && re.Match(data) {
 			found++
 		}
 		if found >= 3 {

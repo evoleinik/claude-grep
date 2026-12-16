@@ -32,8 +32,13 @@ type FileMetadata struct {
 	// the whole thing costs more every time the session grows. Size guards the
 	// assumption: if a file shrank, it was rewritten rather than appended to,
 	// and the file is rebuilt from scratch.
-	Messages int
-	Size     int64
+	Messages    int
+	Size        int64
+	MessageHash string // Codex only, for validating the prefix on append
+}
+
+func (m FileMetadata) current(info os.FileInfo) bool {
+	return info.Size() == m.Size && info.ModTime().Equal(m.LastModified)
 }
 
 // Index is the in-memory representation of a project's vector index.
@@ -128,7 +133,7 @@ func saveIndex(idx *Index) error {
 		return err
 	}
 
-	f, err := os.Create(indexPath(idx.Project))
+	f, err := os.OpenFile(indexPath(idx.Project), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}

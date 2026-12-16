@@ -42,6 +42,9 @@ func orphanProjects() []string {
 			continue
 		}
 		project := strings.TrimSuffix(e.Name(), ".gob")
+		if isCodexIndex(project) {
+			continue
+		}
 		if _, err := os.Stat(filepath.Join(base, project)); err == nil {
 			continue
 		}
@@ -64,6 +67,9 @@ func orphanSkipCounts() (live, migrated int) {
 			continue
 		}
 		project := strings.TrimSuffix(e.Name(), ".gob")
+		if isCodexIndex(project) {
+			continue
+		}
 		if _, err := os.Stat(filepath.Join(base, project)); err == nil {
 			live++
 			continue

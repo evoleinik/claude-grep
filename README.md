@@ -4,13 +4,13 @@
 [![codecov](https://codecov.io/gh/evoleinik/claude-grep/branch/main/graph/badge.svg)](https://app.codecov.io/gh/evoleinik/claude-grep)
 [![Go Reference](https://pkg.go.dev/badge/github.com/evoleinik/claude-grep.svg)](https://pkg.go.dev/github.com/evoleinik/claude-grep)
 
-> grep for your Claude Code conversations.
+> grep for your Claude Code and interactive Codex conversations.
 
-Every Claude Code session is stored as JSONL under `~/.claude/projects/`. That's a
-searchable record of every problem you've solved, every gotcha you've hit, and every
-decision you've made — but it's invisible. `claude-grep` makes it greppable: regex or
-semantic (vector) search over your entire history, with output tuned for both humans
-at a terminal and agents with a finite context window.
+`claude-grep` searches Claude Code sessions in `~/.claude/projects/` and interactive
+Codex chats on the same machine. For Codex over SSH, run it on the remote host.
+It reads both `~/.codex-app/sessions/YYYY/MM/DD/` and `~/.codex-app/archived_sessions/`
+by default. It searches only completed prompts and replies in Codex chats and
+skips code workers, automations and subagents.
 
 It's a single Go binary with no runtime dependencies (ollama is optional, only for
 semantic search).
@@ -41,14 +41,15 @@ go build -o claude-grep .
 ```
 
 **Semantic search** is optional and needs [ollama](https://ollama.com) with the
-`nomic-embed-text` model:
+`embeddinggemma` model.
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
-ollama pull nomic-embed-text
+ollama pull embeddinggemma
 ```
 
-Regex search, doc search, and JSON output all work without ollama.
+Regex search works immediately across both sources without an index or ollama.
+Doc search and JSON output also work without ollama.
 
 ## Quick start
 
@@ -97,7 +98,7 @@ claude-grep -r "error"                 # AI responses only
 claude-grep -C 2 "migration"           # 2 messages of surrounding context
 
 # Semantic search (requires the index + ollama)
-claude-grep --index                    # build the vector index (run once)
+claude-grep --index                    # build or update the vector index
 claude-grep -s "that database fix"     # search by meaning
 claude-grep -s -C 1 "notification"     # with context
 
@@ -270,22 +271,19 @@ priority order:
   what to try next — `try: -d 30, -a, -s`.
 - **Auto-escalation.** ≤5 session files in a project → widen to all projects. Regex
   finds nothing + ollama running → retry semantic. Eliminates manual retry loops.
-- **Self-exclusion.** Skips the session file modified in the last 60s, so the agent
-  searching for X doesn't match itself asking about X.
+- **Self-exclusion.** Search skips the current Codex thread when it can identify
+  it. Otherwise it uses recent file activity to avoid matching the search itself.
 - **Log usage for yourself.** One JSONL line per search → `--usage` aggregates it. Every
   behavior above was discovered by reading real agent telemetry.
 
 ## How it works
 
-**Regex mode** walks `~/.claude/projects/`, parses JSONL session files, and matches with
-Go `regexp`. Files are pre-filtered with literal substring matching before any JSON
-parse (alternation patterns like `(a|b|c)` are decomposed into individual literals and
-OR-checked). 8 goroutines process files concurrently.
+**Regex mode** searches JSONL files concurrently with Go `regexp`. It checks raw
+Claude files for literal substrings and matches Codex messages after extracting their text.
 
 **Semantic mode** embeds the query via ollama (`embeddinggemma`, 768 dims) and computes cosine similarity against the pre-built index (threshold 0.35). A
 dated search (`-d N`, default 7) skips every project whose newest transcript is older than
-the window, before reading its index file. Skips file re-reads when no context is
-requested (~60× faster). The index lives as one gob file per project in
+the window, before reading its index file. Each source has its own gob file per project in
 `~/.claude/search-index/`, and an index run rewrites only the projects it changed.
 
 **BM25 compression** uses Okapi BM25 (k1=1.2, b=0.75) to extract the most query-relevant
@@ -309,9 +307,9 @@ and scope escalations), duplicate searches, and BRE-misuse warnings.
 
 ## Indexing (semantic search)
 
-The first index builds embeddings for all history — slow on CPU (~0.5–1s per message via
-ollama; a 2000-message project ≈ 30 min). After that, incremental runs only process
-new/changed files.
+The next `claude-grep --index` run backfills existing Codex chats, including archives.
+If you already schedule `--index`, it picks up new chats and appended messages
+automatically. No full reindex (`--all`) is needed.
 
 ```bash
 claude-grep --index              # incremental
@@ -329,8 +327,8 @@ Keep it fresh with cron (a lockfile prevents concurrent runs):
 
 - **CPU-only**, no GPU required, but budget 1–2 hours for the first index of a large
   history. Subsequent runs are seconds.
-- **Active sessions** are re-embedded in full on each cron run (their JSONL changes on
-  every message).
+- **Active sessions** only need embeddings for newly appended messages. If earlier
+  Codex messages change, the indexer rebuilds the embeddings for that chat.
 - **Disk:** ~4.5 KB per message (768 float32 dims); 4000 vectors ≈ 17 MB.
 - **ollama must be running** for indexing and semantic search; otherwise both exit with a
   clear error. It is expected at `http://localhost:11434`; set

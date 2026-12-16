@@ -33,6 +33,30 @@ type scored struct {
 	similarity float32
 }
 
+// Each project has a single scoring worker. If a rollout grew between
+// index runs, verify the embedded prefix once and reuse the read for context.
+type liveRollout struct {
+	codexSession
+	checked, valid bool
+	messages       []Message
+}
+
+func (r *liveRollout) matchesIndex(meta FileMetadata) bool {
+	if !r.checked {
+		r.checked = true
+		r.valid = meta.current(r.info)
+		if !r.valid && meta.Messages > 0 && r.info.Size() >= meta.Size {
+			_, messages, err := readCodex(r.path, false)
+			r.valid = err == nil && len(messages) >= meta.Messages &&
+				messageHash(messages[:meta.Messages]) == meta.MessageHash
+			if r.valid {
+				r.messages = messages
+			}
+		}
+	}
+	return r.valid
+}
+
 func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) {
 	// Check ollama
 	if !ollamaReachable() {
@@ -59,8 +83,25 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 
 	// Time filter
 	var cutoff time.Time
-	if opts.MaxDays > 0 {
+	if opts.MaxAge > 0 {
+		cutoff = time.Now().Add(-opts.MaxAge)
+	} else if opts.MaxDays > 0 {
 		cutoff = time.Now().AddDate(0, 0, -opts.MaxDays)
+	}
+
+	// Codex hits always require a live, eligible rollout, even with --archived.
+	liveCodex := make(map[string]*liveRollout)
+	codexProjects := make(map[string]bool)
+	var excludeFile string
+	for s := range codexSessions(searchPath, cutoff) {
+		if opts.ExcludeSelf && s.self {
+			excludeFile = s.path
+			continue
+		}
+		liveCodex[s.path] = &liveRollout{codexSession: s}
+		if opts.ExcludeProject == "" || !strings.Contains(s.project, opts.ExcludeProject) {
+			codexProjects[codexPrefix+s.project] = true
+		}
 	}
 
 	var candidates []scored
@@ -68,9 +109,8 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 	archivedSkipped := 0
 
 	// Find the current session file to exclude
-	var excludeFile string
-	if opts.ExcludeSelf {
-		excludeFile = findNewestSessionFile(searchPath)
+	if opts.ExcludeSelf && excludeFile == "" {
+		excludeFile = findNewestSessionFile(searchPath, liveCodex)
 	}
 
 	// Collect the projects worth opening BEFORE doing any I/O, so the expensive
@@ -81,13 +121,16 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 			continue
 		}
 		project := e.Name()[:len(e.Name())-4]
+		if isCodexIndex(project) {
+			if codexProjects[project] {
+				todo = append(todo, project)
+			}
+			continue
+		}
 
 		// Filter by project if not searching all
-		if !searchAll {
-			projectDir := filepath.Join(projectsBase, project)
-			if !strings.HasPrefix(projectDir, searchPath) && projectDir != searchPath {
-				continue
-			}
+		if !searchAll && !inClaudeProject(project, filepath.Base(searchPath)) {
+			continue
 		}
 		if opts.ExcludeProject != "" && strings.Contains(project, opts.ExcludeProject) {
 			continue
@@ -149,6 +192,7 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 					localStale = true
 					continue
 				}
+				codex := isCodexIndex(project)
 				for _, entry := range idx.Entries {
 					if excludeFile != "" && entry.FilePath == excludeFile {
 						continue
@@ -163,6 +207,13 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 						}
 					}
 					if sim := cosineSimilarity(queryVec, entry.Vector); sim > simFloor {
+						if codex {
+							s := liveCodex[entry.FilePath]
+							if s == nil || codexPrefix+s.project != project || s.id != entry.SessionID ||
+								!s.matchesIndex(idx.Files[entry.FilePath]) {
+								continue
+							}
+						}
 						local = append(local, scored{entry: entry, similarity: sim})
 					}
 				}
@@ -221,16 +272,26 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 		candidates = candidates[:limit]
 	}
 
-	// Convert to matches, with lazy context retrieval
+	// Session ranking keeps hits together. Retain only the last parsed
+	// transcript so several chunks share one read, even for large rollouts.
 	var matches []Match
+	var contextPath string
+	var allMsgs []Message
 	for _, c := range candidates {
+		rollout := liveCodex[c.entry.FilePath]
+		var project string
+		if rollout != nil {
+			project = rollout.project
+		} else {
+			project = extractProject(c.entry.FilePath)
+		}
 		msg := Message{
 			Role:      c.entry.Role,
 			Type:      c.entry.Role,
 			Text:      c.entry.Preview,
 			Timestamp: c.entry.Timestamp,
 			SessionID: c.entry.SessionID,
-			Project:   extractProject(c.entry.FilePath),
+			Project:   project,
 			FilePath:  c.entry.FilePath,
 			MsgIndex:  c.entry.MsgIndex,
 		}
@@ -242,8 +303,15 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 
 		// Only re-read file if context requested or preview is empty
 		if (opts.Before > 0 || opts.After > 0) || c.entry.Preview == "" {
-			if data, err := os.ReadFile(c.entry.FilePath); err == nil {
-				allMsgs := parseJSONL(c.entry.FilePath, data)
+			if contextPath != c.entry.FilePath {
+				contextPath = c.entry.FilePath
+				if rollout != nil && rollout.messages != nil {
+					allMsgs = rollout.messages
+				} else {
+					allMsgs, _, _ = readSession(contextPath, nil, nil)
+				}
+			}
+			if len(allMsgs) > 0 {
 				// Find matching message by index
 				if c.entry.MsgIndex < len(allMsgs) {
 					m.Message.Text = allMsgs[c.entry.MsgIndex].Text

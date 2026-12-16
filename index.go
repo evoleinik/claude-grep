@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -155,6 +156,11 @@ func runIndex(reindexAll bool) {
 	projectsDir := filepath.Join(home, ".claude", "projects")
 
 	entries, err := os.ReadDir(projectsDir)
+	if os.IsNotExist(err) {
+		if info, statErr := os.Stat(codexRoot()); statErr == nil && info.IsDir() {
+			err = nil
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: cannot read %s: %v\n", projectsDir, err)
 		releaseLock()
@@ -164,13 +170,22 @@ func runIndex(reindexAll bool) {
 	totalNew := 0
 	totalSkipped := 0
 
+	var projects []string
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+		if e.IsDir() {
+			projects = append(projects, e.Name())
 		}
-		project := e.Name()
-		projectPath := filepath.Join(projectsDir, project)
+	}
+	codexFiles := make(map[string][]string)
+	for s := range codexSessions(projectsDir, time.Time{}) {
+		key := codexPrefix + s.project
+		if len(codexFiles[key]) == 0 {
+			projects = append(projects, key)
+		}
+		codexFiles[key] = append(codexFiles[key], s.path)
+	}
 
+	for _, project := range projects {
 		idx := loadIndex(project)
 		// Save a project only when this run changed it. Saving every project
 		// rewrote all 935 live gobs (4.35 GB) every 30 minutes, about 209 GB a
@@ -184,16 +199,12 @@ func runIndex(reindexAll bool) {
 		}
 		idx.EmbedModel = indexStamp
 
-		// Find JSONL files
-		var files []string
-		filepath.Walk(projectPath, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".jsonl") {
-				return nil
-			}
-			files = append(files, path)
-			return nil
-		})
+		files, codex := codexFiles[project]
+		if !codex {
+			files, _ = claudeFiles(filepath.Join(projectsDir, project), time.Time{})
+		}
 
+	filesLoop:
 		for _, fpath := range files {
 			info, err := os.Stat(fpath)
 			if err != nil {
@@ -202,8 +213,9 @@ func runIndex(reindexAll bool) {
 
 			// Check if already indexed (and not modified)
 			startAt := 0
-			if meta, ok := idx.Files[fpath]; ok {
-				if !info.ModTime().After(meta.LastModified) {
+			meta, indexed := idx.Files[fpath]
+			if indexed {
+				if (codex && meta.current(info)) || (!codex && !info.ModTime().After(meta.LastModified)) {
 					totalSkipped++
 					continue
 				}
@@ -212,42 +224,33 @@ func runIndex(reindexAll bool) {
 				// be trusted for incremental work and is rebuilt.
 				if meta.Messages > 0 && info.Size() >= meta.Size {
 					startAt = meta.Messages
-				} else {
-					idx.Entries = removeEntriesForFile(idx.Entries, fpath)
-					dirty = true
 				}
 			}
 
-			// Parse and index
-			data, err := os.ReadFile(fpath)
-			if err != nil {
+			messages, _, err := readSession(fpath, nil, nil)
+			if err != nil || (codex && len(messages) > 0 && codexPrefix+messages[0].Project != project) {
 				continue
 			}
 
-			messages := parseJSONL(fpath, data)
-			if len(messages) == 0 {
-				continue
-			}
-
-			sessionID := extractSessionID(fpath)
-			if startAt > len(messages) {
-				// Fewer messages than last time despite a bigger file: the parse
-				// changed under us. Rebuild rather than guess.
+			// A rewritten rollout can be larger than the original. Verify the
+			// previously embedded prefix before treating it as an append.
+			if indexed && (startAt == 0 || startAt > len(messages) ||
+				(codex && meta.MessageHash != messageHash(messages[:startAt]))) {
 				idx.Entries = removeEntriesForFile(idx.Entries, fpath)
+				delete(idx.Files, fpath)
 				startAt = 0
 				dirty = true
 			}
-			newMsgs := messages[startAt:]
-			if len(newMsgs) == 0 {
-				idx.Files[fpath] = FileMetadata{FilePath: fpath, LastModified: info.ModTime(),
-					Messages: len(messages), Size: info.Size()}
-				dirty = true
-				totalSkipped++
+			if len(messages) == 0 {
 				continue
 			}
-			fmt.Fprintf(os.Stderr, "indexing: %s/%s (%d new of %d messages)\n",
-				project, sessionID, len(newMsgs), len(messages))
+			newMsgs := messages[startAt:]
+			if len(newMsgs) > 0 {
+				fmt.Fprintf(os.Stderr, "indexing: %s/%s (%d new of %d messages)\n",
+					project, messages[0].SessionID, len(newMsgs), len(messages))
+			}
 
+			before := len(idx.Entries)
 			for _, msg := range newMsgs {
 				text := msg.Text
 				if len(text) > maxEmbedChars {
@@ -261,6 +264,11 @@ func runIndex(reindexAll bool) {
 					vec, err := embedDoc(piece)
 					if err != nil {
 						fmt.Fprintf(os.Stderr, "  embed error: %v\n", err)
+						if codex {
+							// Retry the entire addition on the next scheduled run.
+							idx.Entries = idx.Entries[:before]
+							continue filesLoop
+						}
 						continue
 					}
 
@@ -281,14 +289,22 @@ func runIndex(reindexAll bool) {
 				}
 			}
 
-			idx.Files[fpath] = FileMetadata{
+			meta = FileMetadata{
 				FilePath:     fpath,
 				LastModified: info.ModTime(),
 				Messages:     len(messages),
 				Size:         info.Size(),
 			}
+			if codex {
+				meta.MessageHash = messageHash(messages)
+			}
+			idx.Files[fpath] = meta
 			dirty = true
-			totalNew++
+			if len(newMsgs) == 0 {
+				totalSkipped++
+			} else {
+				totalNew++
+			}
 		}
 
 		if !dirty {
@@ -300,6 +316,15 @@ func runIndex(reindexAll bool) {
 	}
 
 	fmt.Fprintf(os.Stderr, "done: %d files indexed, %d skipped (unchanged)\n", totalNew, totalSkipped)
+}
+
+func messageHash(messages []Message) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, msg := range messages {
+		_ = enc.Encode(msg)
+	}
+	return string(h.Sum(nil))
 }
 
 func printIndexStatus(allProjects bool) {
@@ -375,7 +400,7 @@ func embedRaw(text string) ([]float32, error) {
 		return nil, err
 	}
 
-	if len(result.Embeddings) == 0 {
+	if len(result.Embeddings) == 0 || len(result.Embeddings[0]) == 0 {
 		return nil, fmt.Errorf("no embeddings returned")
 	}
 

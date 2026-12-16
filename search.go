@@ -81,18 +81,13 @@ func regexSearch(pattern, searchPath string, opts SearchOpts) ([]Match, SearchSt
 // (OR-of-literals, for regex) or gate (AND-of-tokens, for tokenized recovery)
 // selects which files to scan; the other must be nil.
 func searchCore(re *regexp.Regexp, prefilter [][]byte, gate [][]byte, searchPath string, opts SearchOpts) ([]Match, SearchStats, error) {
-	var files []string
-	var err error
-	if opts.MaxAge > 0 {
-		files, err = findSessionFilesWithAge(searchPath, opts.MaxAge)
-	} else {
-		files, err = findSessionFiles(searchPath, opts.MaxDays)
+	age := opts.MaxAge
+	if age <= 0 {
+		age = time.Duration(opts.MaxDays) * 24 * time.Hour
 	}
+	files, err := sessionFiles(searchPath, age, opts.ExcludeSelf)
 	if err != nil {
 		return nil, SearchStats{}, err
-	}
-	if opts.ExcludeSelf && len(files) > 0 {
-		files = excludeNewestFile(files)
 	}
 	if opts.ExcludeProject != "" {
 		kept := files[:0]
@@ -174,7 +169,46 @@ func findSessionFiles(searchPath string, maxDays int) ([]string, error) {
 }
 
 func findSessionFilesWithAge(searchPath string, maxAge time.Duration) ([]string, error) {
+	return sessionFiles(searchPath, maxAge, false)
+}
+
+func sessionFiles(searchPath string, maxAge time.Duration, excludeSelf bool) ([]string, error) {
 	cutoff := time.Now().Add(-maxAge)
+	files, err := claudeFiles(searchPath, cutoff)
+	// A project with enough Codex chats no longer auto-widens to all
+	// projects. Keep its Claude worktrees in scope in both search modes.
+	home, _ := os.UserHomeDir()
+	if base := filepath.Dir(searchPath); base == filepath.Join(home, ".claude", "projects") {
+		entries, _ := os.ReadDir(base)
+		name := filepath.Base(searchPath)
+		for _, e := range entries {
+			if e.IsDir() && e.Name() != name && inClaudeProject(e.Name(), name) {
+				more, _ := claudeFiles(filepath.Join(base, e.Name()), cutoff)
+				files = append(files, more...)
+			}
+		}
+	}
+	foundSelf := false
+	for s := range codexSessions(searchPath, cutoff) {
+		if excludeSelf && s.self {
+			foundSelf = true
+			continue
+		}
+		files = append(files, s.path)
+	}
+	// Prefer the full thread ID when available. A different session may
+	// be writing at the same time.
+	if excludeSelf && !foundSelf {
+		files = excludeNewestFile(files)
+	}
+	return files, err
+}
+
+func inClaudeProject(project, scope string) bool {
+	return project == scope || strings.HasPrefix(project, scope+"--claude-worktrees-")
+}
+
+func claudeFiles(searchPath string, cutoff time.Time) ([]string, error) {
 	var files []string
 
 	err := filepath.Walk(searchPath, func(path string, info os.FileInfo, err error) error {
@@ -197,25 +231,49 @@ func findSessionFilesWithAge(searchPath string, maxAge time.Duration) ([]string,
 	return files, err
 }
 
-// searchFileTracked searches a single JSONL file and reports whether the prefilter skipped it.
-func searchFileTracked(filepath string, re *regexp.Regexp, prefilter [][]byte, gate [][]byte, opts SearchOpts) (matches []Match, prefilterSkipped bool) {
-	data, err := os.ReadFile(filepath)
+// readSession applies optional file-level filters. Codex rollouts mostly
+// contain tool traffic, which must not satisfy the AND gate or be copied
+// into the lowercased search buffer.
+func readSession(path string, prefilter, gate [][]byte) (messages []Message, skipped bool, err error) {
+	var data []byte
+	codex := isCodexPath(path)
+	if codex {
+		_, messages, err = readCodex(path, false)
+		// The messages are already parsed. Match the regex directly.
+		if err != nil || gate == nil {
+			return messages, false, err
+		}
+		for _, msg := range messages {
+			data = append(data, msg.Text...)
+			data = append(data, '\n')
+		}
+	} else {
+		data, err = os.ReadFile(path)
+	}
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 
 	// File selection: AND-gate (tokenized) takes precedence over OR-prefilter (regex).
 	if gate != nil {
 		if !containsAllTokens(data, gate) {
-			return nil, true
+			return nil, true, nil
 		}
 	} else if !prefilterMatch(data, prefilter) {
-		return nil, true
+		return nil, true, nil
 	}
 
-	messages := parseJSONL(filepath, data)
-	if len(messages) == 0 {
-		return nil, false
+	if !codex {
+		messages = parseJSONL(path, data)
+	}
+	return messages, false, nil
+}
+
+// searchFileTracked searches a single JSONL file and reports whether the prefilter skipped it.
+func searchFileTracked(filepath string, re *regexp.Regexp, prefilter [][]byte, gate [][]byte, opts SearchOpts) (matches []Match, prefilterSkipped bool) {
+	messages, skipped, err := readSession(filepath, prefilter, gate)
+	if err != nil || len(messages) == 0 {
+		return nil, skipped
 	}
 
 	for i, msg := range messages {
@@ -460,6 +518,10 @@ func extractSessionID(fpath string) string {
 }
 
 func extractProject(fpath string) string {
+	if isCodexPath(fpath) {
+		s, _, _ := readCodex(fpath, true)
+		return s.project
+	}
 	return filepath.Base(filepath.Dir(fpath))
 }
 
@@ -571,7 +633,7 @@ func isRegexMeta(c byte) bool {
 
 // findNewestSessionFile returns the path of the most recently modified .jsonl
 // file under searchPath, if modified within the last 60 seconds.
-func findNewestSessionFile(searchPath string) string {
+func findNewestSessionFile(searchPath string, codex map[string]*liveRollout) string {
 	var newest string
 	var newestMod time.Time
 
@@ -586,6 +648,12 @@ func findNewestSessionFile(searchPath string) string {
 		return nil
 	})
 
+	for _, s := range codex {
+		if s.info.ModTime().After(newestMod) {
+			newestMod = s.info.ModTime()
+			newest = s.path
+		}
+	}
 	if time.Since(newestMod) > 60*time.Second {
 		return ""
 	}

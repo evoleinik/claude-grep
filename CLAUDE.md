@@ -1,6 +1,6 @@
 ## claude-grep
 
-Search Claude Code session history.
+Search Claude Code and interactive Codex session history.
 
 ### Quick reference
 
@@ -29,8 +29,8 @@ scripts/coverage.sh     # all tests + total coverage; exit 1 under 80%. CI runs 
   drive it in a sandbox (`newSandbox`): temp `$HOME`, fixture transcripts, fake ollama.
   A new flag, subcommand or exit path gets an e2e case, because `main()` and the `run*`
   entry points call `os.Exit` and cannot be reached from a unit test.
-- Fixture transcripts get an hour-old mtime (`sandbox.session`). The search skips the
-  newest file when it is under 60s old, so a just-written fixture silently vanishes.
+- Fixture transcripts get an hour-old mtime (`sandbox.session`). Search can skip the
+  newest file when it is under 60s old, so a just-written fixture can vanish.
 - The bench drops any project whose name contains `claude-grep`. Bench fixtures use
   their own project name, never one derived from the temp dir.
 - Coverage of the child binary reaches the profile because `go test -cover` sets
@@ -44,6 +44,7 @@ scripts/coverage.sh     # all tests + total coverage; exit 1 under 80%. CI runs 
 |------|---------|
 | `main.go` | CLI flags, routing |
 | `search.go` | JSONL parsing, regex search, concurrent file processing |
+| `codex.go` | Codex rollout discovery, header checks and message parsing |
 | `bm25.go` | BM25 query-focused paragraph compression |
 | `format.go` | Terminal (colored) and JSON output |
 | `index.go` | Ollama embedding, incremental indexer |
@@ -54,7 +55,7 @@ scripts/coverage.sh     # all tests + total coverage; exit 1 under 80%. CI runs 
 ### Key design decisions
 
 - Zero dependencies (stdlib only + ollama HTTP API)
-- Pre-filter with `bytes.Contains` before JSON parse (10x faster)
+- Pre-filter Claude files with `bytes.Contains` before JSON parse (10x faster)
 - Gob encoding for index (fast serialize/deserialize in Go)
 - Concurrent file search with fan-out/fan-in pattern
 - Embedding model: `embeddinggemma` with ASYMMETRIC prefixes (`embedQuery` / `embedDoc`).
@@ -88,10 +89,26 @@ scripts/coverage.sh     # all tests + total coverage; exit 1 under 80%. CI runs 
 - Tokenized tokens are stop-word filtered. The AND gate is per session FILE, and
   files run tens of KB, so keeping "the"/"and"/"for" admitted nearly every session
 - Short-pattern warning: patterns with longest literal ≤3 chars get a stderr hint to use `-s` instead
-- Self-exclusion: automatically skips the current session file (most recently modified within 60s) to avoid self-referential results
+- Match `CODEX_THREAD_ID` against the full header ID before shortening it for display.
+  Fall back to the newest file only if no thread matches and the file is recent.
 - JSON output (`--json`) preserves full uncompressed text
 
-### What gets indexed (measured 2026-09-08)
+### Codex rollouts
+
+Even over SSH, `session_meta` reports `Codex Desktop` as the originator. Require
+`source=vscode`, `thread_source=user` and no parent thread. Derive the project
+from `encodePath(cwd)` and the session ID from the header's `id`. Only the index
+key gets the `codex` prefix.
+
+Use only `event_msg` events with `item_completed` for `UserMessage` and
+`AgentMessage`. Other records duplicate turns or contain hidden tool context.
+Match regexes and check required tokens against the extracted text.
+
+Archived Codex chats still have full transcripts. Even with `--archived`, skip
+Codex vectors if the file is gone. A rewritten rollout can grow, so check
+`FileMetadata.MessageHash` before reusing vectors for earlier messages.
+
+### What gets indexed for Claude Code (measured 2026-09-08)
 
 `extractText` keeps content blocks of type `text`, `tool_use` and `tool_result`.
 Tool output IS indexed.
