@@ -72,7 +72,7 @@ func TestIndexRewritesOnlyChangedProjects(t *testing.T) {
 	writeTranscript(t, b, "2026-11-04T10:00:00Z", "first in b")
 	os.MkdirAll(indexDir(), 0755)
 
-	runIndex(false)
+	runIndex(false, false, 0)
 	if len(loadIndex("a").Entries) != 1 || len(loadIndex("b").Entries) != 1 {
 		t.Fatal("first run must index both projects")
 	}
@@ -87,7 +87,7 @@ func TestIndexRewritesOnlyChangedProjects(t *testing.T) {
 	// tick as the first write looks unchanged. Move it forward explicitly.
 	later := time.Now().Add(time.Minute)
 	os.Chtimes(a, later, later)
-	runIndex(false)
+	runIndex(false, false, 0)
 
 	if got := len(loadIndex("a").Entries); got != 2 {
 		t.Errorf("changed project a: want 2 entries saved, got %d", got)

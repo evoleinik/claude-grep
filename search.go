@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"os"
@@ -58,7 +59,8 @@ type SearchOpts struct {
 	// 2048 chars, so a short query scores them higher. Measured 2026-09-08,
 	// mixing them made 100% of every top-100 archived and dropped the labeled
 	// bench from 0.43 MRR to 0.00. Search them deliberately with --archived.
-	IncludeArchived bool
+	IncludeArchived  bool
+	IncludeAutomated bool
 	// ExcludeProject drops any project whose name contains this substring.
 	// Needed because indexing tool output makes a session that RAN a query
 	// contain that query verbatim, so the session doing the measuring pollutes
@@ -85,7 +87,7 @@ func searchCore(re *regexp.Regexp, prefilter [][]byte, gate [][]byte, searchPath
 	if age <= 0 {
 		age = time.Duration(opts.MaxDays) * 24 * time.Hour
 	}
-	files, err := sessionFiles(searchPath, age, opts.ExcludeSelf)
+	files, err := sessionFiles(searchPath, age, opts.ExcludeSelf, opts.IncludeAutomated)
 	if err != nil {
 		return nil, SearchStats{}, err
 	}
@@ -164,15 +166,37 @@ func searchCore(re *regexp.Regexp, prefilter [][]byte, gate [][]byte, searchPath
 }
 
 // findSessionFiles finds JSONL files modified within the given time range.
-func findSessionFiles(searchPath string, maxDays int) ([]string, error) {
-	return findSessionFilesWithAge(searchPath, time.Duration(maxDays)*24*time.Hour)
+func findSessionFiles(searchPath string, maxDays int, automated bool) ([]string, error) {
+	return sessionFiles(searchPath, time.Duration(maxDays)*24*time.Hour, false, automated)
 }
 
-func findSessionFilesWithAge(searchPath string, maxAge time.Duration) ([]string, error) {
-	return sessionFiles(searchPath, maxAge, false)
+// A queue record can precede the entry point. Inspect top-level metadata
+// only, since transcripts often quote other sessions in message text.
+func automatedClaude(path string) bool {
+	if filepath.Base(filepath.Dir(path)) == "subagents" || strings.HasPrefix(filepath.Base(path), "agent-") {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	scan := bufio.NewReader(f)
+	for {
+		line, err := scan.ReadBytes('\n')
+		if bytes.Contains(line, []byte(`"entrypoint"`)) {
+			var rec struct{ Entrypoint string }
+			if json.Unmarshal(line, &rec) == nil && rec.Entrypoint != "" {
+				return rec.Entrypoint == "sdk-py" || rec.Entrypoint == "sdk-cli"
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
 }
 
-func sessionFiles(searchPath string, maxAge time.Duration, excludeSelf bool) ([]string, error) {
+func sessionFiles(searchPath string, maxAge time.Duration, excludeSelf, automated bool) ([]string, error) {
 	cutoff := time.Now().Add(-maxAge)
 	files, err := claudeFiles(searchPath, cutoff)
 	// A project with enough Codex chats no longer auto-widens to all
@@ -188,8 +212,17 @@ func sessionFiles(searchPath string, maxAge time.Duration, excludeSelf bool) ([]
 			}
 		}
 	}
+	if !automated {
+		kept := files[:0]
+		for _, path := range files {
+			if !automatedClaude(path) {
+				kept = append(kept, path)
+			}
+		}
+		files = kept
+	}
 	foundSelf := false
-	for s := range codexSessions(searchPath, cutoff) {
+	for s := range codexSessions(searchPath, cutoff, automated) {
 		if excludeSelf && s.self {
 			foundSelf = true
 			continue

@@ -272,7 +272,7 @@ func sessionBenchVerdict(recs []BenchRecord) (bool, string) {
 
 // runBench is the CLI entry: records to stdout (bare JSON array), summary to stderr.
 func runBench(corpusPath string) {
-	searchDir, err := resolveSearchPath(true) // benchmark always runs at all-projects scope
+	searchDir, err := resolveSearchPath(true, false) // benchmark always runs at all-projects scope
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bench: %v\n", err)
 		os.Exit(2)

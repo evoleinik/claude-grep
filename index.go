@@ -138,7 +138,7 @@ func releaseLock() {
 	os.Remove(lockPath())
 }
 
-func runIndex(reindexAll bool) {
+func runIndex(reindexAll, automated bool, days int) {
 	if !acquireLock() {
 		fmt.Fprintln(os.Stderr, "indexing already in progress")
 		return
@@ -157,8 +157,11 @@ func runIndex(reindexAll bool) {
 
 	entries, err := os.ReadDir(projectsDir)
 	if os.IsNotExist(err) {
-		if info, statErr := os.Stat(codexRoot()); statErr == nil && info.IsDir() {
-			err = nil
+		for _, root := range codexRoots(automated) {
+			if info, statErr := os.Stat(root); statErr == nil && info.IsDir() {
+				err = nil
+				break
+			}
 		}
 	}
 	if err != nil {
@@ -177,7 +180,11 @@ func runIndex(reindexAll bool) {
 		}
 	}
 	codexFiles := make(map[string][]string)
-	for s := range codexSessions(projectsDir, time.Time{}) {
+	workerCutoff := time.Now().AddDate(0, 0, -days)
+	for s := range codexSessions(projectsDir, time.Time{}, automated) {
+		if s.automated && days > 0 && s.info.ModTime().Before(workerCutoff) {
+			continue
+		}
 		key := codexPrefix + s.project
 		if len(codexFiles[key]) == 0 {
 			projects = append(projects, key)
@@ -214,6 +221,13 @@ func runIndex(reindexAll bool) {
 			// Check if already indexed (and not modified)
 			startAt := 0
 			meta, indexed := idx.Files[fpath]
+			if !codex && !meta.Automated && automatedClaude(fpath) {
+				meta.Automated = true
+				if indexed {
+					idx.Files[fpath] = meta
+					dirty = true
+				}
+			}
 			if indexed {
 				if (codex && meta.current(info)) || (!codex && !info.ModTime().After(meta.LastModified)) {
 					totalSkipped++
@@ -290,6 +304,7 @@ func runIndex(reindexAll bool) {
 			}
 
 			meta = FileMetadata{
+				Automated:    meta.Automated,
 				FilePath:     fpath,
 				LastModified: info.ModTime(),
 				Messages:     len(messages),

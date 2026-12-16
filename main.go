@@ -41,6 +41,7 @@ func main() {
 	benchDocsPath := flag.String("bench-docs", "", "run the labeled docs benchmark over a JSON corpus")
 	reembedOrphans := flag.Bool("reembed-orphans", false, "re-embed indexes whose project is gone from disk")
 	apply := flag.Bool("apply", false, "with --reembed-orphans: actually write")
+	automated := flag.Bool("include-automated", false, "include worker and subagent sessions")
 	archived := flag.Bool("archived", false, "also search projects whose transcripts Claude Code deleted")
 	shard := flag.Int("shard", 0, "with --reembed-orphans: this shard index")
 	shards := flag.Int("shards", 1, "with --reembed-orphans: total shards (run N processes over disjoint projects)")
@@ -70,11 +71,13 @@ Flags:
   -B N          context messages before
   -A N          context messages after
   -s            semantic search (requires index)
+  --include-automated  include Claude and Codex workers and subagents (default: manual only)
   --archived    also search Claude projects whose transcripts were deleted (their
                 vectors come from 200-char previews, so they outrank live
                 full-text results — off by default for that reason)
   --json        JSON output
   --index       build/update the Claude Code and Codex vector indexes
+                add --include-automated to index Codex workers modified in -d days
   --status      show index stats (with --index)
   --all         reindex everything (with --index)
   --usage       show usage stats (agent telemetry)
@@ -180,7 +183,7 @@ Exit codes:
 			printIndexStatus(*allProjects)
 			return
 		}
-		runIndex(*allProjects || *indexAll)
+		runIndex(*allProjects || *indexAll, *automated, *maxDays)
 		return
 	}
 
@@ -225,7 +228,7 @@ Exit codes:
 	// Extra args only trigger for truly unknown positional args (e.g. file paths).
 
 	// Resolve search path
-	searchPath, err := resolveSearchPath(*allProjects)
+	searchPath, err := resolveSearchPath(*allProjects, *automated)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		os.Exit(2)
@@ -233,9 +236,9 @@ Exit codes:
 
 	// Auto-escalate to all projects if current project has very few sessions
 	if !*allProjects {
-		files, _ := findSessionFiles(searchPath, *maxDays)
+		files, _ := findSessionFiles(searchPath, *maxDays, *automated)
 		if len(files) <= 5 {
-			allSearchPath, err := resolveSearchPath(true)
+			allSearchPath, err := resolveSearchPath(true, *automated)
 			if err == nil {
 				fmt.Fprintf(os.Stderr, "only %d sessions in project scope — searching all projects\n", len(files))
 				searchPath = allSearchPath
@@ -251,6 +254,9 @@ Exit codes:
 
 	// Build flags string for telemetry
 	var flagList []string
+	if *automated {
+		flagList = append(flagList, "--include-automated")
+	}
 	if *prompts {
 		flagList = append(flagList, "-p")
 	}
@@ -283,14 +289,15 @@ Exit codes:
 	}
 
 	opts := SearchOpts{
-		Role:            role,
-		MaxResults:      *maxResults,
-		MaxDays:         *maxDays,
-		Before:          *ctxBefore,
-		After:           *ctxAfter,
-		ListOnly:        *listOnly,
-		ExcludeSelf:     true,
-		IncludeArchived: *archived,
+		Role:             role,
+		MaxResults:       *maxResults,
+		MaxDays:          *maxDays,
+		Before:           *ctxBefore,
+		After:            *ctxAfter,
+		ListOnly:         *listOnly,
+		ExcludeSelf:      true,
+		IncludeArchived:  *archived,
+		IncludeAutomated: *automated,
 	}
 	if *maxHours > 0 {
 		opts.MaxAge = time.Duration(*maxHours) * time.Hour
@@ -322,7 +329,7 @@ Exit codes:
 			os.Exit(2)
 		}
 		capped := len(matches) >= opts.MaxResults
-		files, _ := findSessionFiles(searchPath, opts.MaxDays)
+		files, _ := findSessionFiles(searchPath, opts.MaxDays, opts.IncludeAutomated)
 		logUsage(UsageEvent{
 			Pattern: pattern, Mode: "semantic", Flags: strings.Join(flagList, " "),
 			Results: len(matches), Files: len(files), Days: *maxDays,
@@ -457,7 +464,7 @@ func reorderArgs() {
 	os.Args = append([]string{os.Args[0]}, append(flags, positional...)...)
 }
 
-func resolveSearchPath(allProjects bool) (string, error) {
+func resolveSearchPath(allProjects, automated bool) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -481,7 +488,7 @@ func resolveSearchPath(allProjects bool) (string, error) {
 	substituted := false
 	if main, ok := mainRepoPath(cwd); ok {
 		mainPath := filepath.Join(base, encodePath(main))
-		if _, err := os.Stat(mainPath); err == nil || hasCodexSessions(mainPath) {
+		if _, err := os.Stat(mainPath); err == nil || hasCodexSessions(mainPath, automated) {
 			candidate = main
 			substituted = true
 		}
@@ -490,7 +497,7 @@ func resolveSearchPath(allProjects bool) (string, error) {
 	encoded := encodePath(candidate)
 	path := filepath.Join(base, encoded)
 
-	if _, err := os.Stat(path); os.IsNotExist(err) && !hasCodexSessions(path) {
+	if _, err := os.Stat(path); os.IsNotExist(err) && !hasCodexSessions(path, automated) {
 		return "", fmt.Errorf("no sessions for %s\ntry -a to search all projects", cwd)
 	}
 	if substituted {
@@ -576,7 +583,7 @@ func printNearMiss(pattern, searchPath string, opts SearchOpts) {
 	if err != nil {
 		return
 	}
-	files, err := findSessionFiles(searchPath, opts.MaxDays)
+	files, err := findSessionFiles(searchPath, opts.MaxDays, opts.IncludeAutomated)
 	if err != nil || len(files) == 0 {
 		return
 	}

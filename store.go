@@ -34,6 +34,7 @@ type FileMetadata struct {
 	// and the file is rebuilt from scratch.
 	Messages    int
 	Size        int64
+	Automated   bool   // retain Claude worker classification after transcript deletion
 	MessageHash string // Codex only, for validating the prefix on append
 }
 

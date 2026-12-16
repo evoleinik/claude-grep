@@ -10,7 +10,8 @@ claude-grep -s "meaning query"     # semantic search
 claude-grep --json "x" | jq .      # JSON output
 claude-grep -p -C 2 "error"        # prompts only, with context
 claude-grep -a -d 30 "deploy"      # all projects, 30 days
-claude-grep --index                # build/update index
+claude-grep --include-automated "x"  # include jobs and subagents
+claude-grep --index --include-automated  # refresh manual and worker indexes
 claude-grep --index --status       # index stats
 ```
 

@@ -157,3 +157,34 @@ func TestE2ECodexLiveAppend(t *testing.T) {
 	sb.run("-s", "nectarine").want(t, 0, "cccccccc-456").lacks(t, "cccccccc-234")
 	sb.run("-r", "^[[:alnum:]]+ update").want(t, 0, "nectarine update")
 }
+
+func TestE2EIncludeAutomated(t *testing.T) {
+	sb := newSandbox(t)
+	sb.fakeOllama()
+	sb.session(sb.project(), "human", you("almond manual"))
+	for _, kind := range []string{"sdk-py", "sdk-cli"} {
+		path := sb.session(sb.project(), kind)
+		sb.writeFile(path, "{\"type\":\"queue-operation\"}\n{\"entrypoint\":\""+kind+"\"}\n")
+		sb.appendTurns(path, time.Now().Add(-time.Hour), you("almond bot"))
+	}
+	sb.session(filepath.Join(sb.project(), "human", "subagents"), "agent-review", ai("almond nested"))
+	sb.rollout(sb.cwd, "remote-user", desktopUser, codexTurn("UserMessage", "almond manual"))
+	sb.rollout(sb.cwd, "remote-child", `"source":{"subagent":{"thread_spawn":{}}},"thread_source":"subagent"`, codexTurn("AgentMessage", "almond child"))
+	for _, dir := range []string{".codex", ".codex-sub", ".codex-curate"} {
+		p := filepath.Join(sb.home, dir, "sessions", "2026", "12", "15", "rollout-job.jsonl")
+		data := fmt.Sprintf(`{"type":"session_meta","payload":{"originator":"codex_exec","source":"exec","id":"job%s","cwd":%q}}
+{"timestamp":"%s","type":"event_msg","payload":{"type":"agent_message","message":"almond worker"}}
+{"timestamp":"%s","type":"event_msg","payload":{"type":"agent_reasoning","message":"almond secret"}}
+`, dir, sb.cwd, recentTS(), recentTS())
+		sb.writeFile(p, data)
+		past := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sb.run("--index", "--include-automated").want(t, 0, "8 files indexed")
+	for _, mode := range [][]string{nil, {"-s"}} {
+		sb.run(append(mode, "-a", "--json", "almond")...).want(t, 0, "human", "remote-user").lacks(t, "job.", "remote-child", "agent-review", "sdk-")
+		sb.run(append(mode, "-a", "almond", "--include-automated", "--json")...).want(t, 0, "human", "remote-user", "remote-child", "job.codex", "job.codex-su", "agent-review", "sdk-py", "sdk-cli").lacks(t, "job.codex-cu", "secret")
+	}
+}

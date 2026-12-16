@@ -9,8 +9,23 @@
 `claude-grep` searches Claude Code sessions in `~/.claude/projects/` and interactive
 Codex chats on the same machine. For Codex over SSH, run it on the remote host.
 It reads both `~/.codex-app/sessions/YYYY/MM/DD/` and `~/.codex-app/archived_sessions/`
-by default. It searches only completed prompts and replies in Codex chats and
-skips code workers, automations and subagents.
+by default. Searches return manual sessions. Add `--include-automated` to include
+Claude SDK sessions, Claude subagents, Codex jobs and Codex subagents.
+The flag works with regex, keyword recovery and semantic search. Codex contributes
+only visible prompts and replies from `~/.codex-app`, `~/.codex` and `~/.codex-sub`.
+The curator's separate `~/.codex-curate` home stays out.
+
+```bash
+claude-grep -s "deployment checks"                       # manual chats
+claude-grep --include-automated -s "deployment checks"   # include workers
+claude-grep --index --include-automated                   # refresh worker vectors too
+```
+
+The index keeps existing Claude vectors. Search filters them before ranking.
+For Codex workers the index command reads files modified in the last seven days.
+Use `--index --include-automated -d 30` to extend that window to a month.
+Older indexed messages remain searchable within the search date range.
+Regex search reads the original files directly.
 
 It's a single Go binary with no runtime dependencies (ollama is optional, only for
 semantic search).
@@ -125,6 +140,7 @@ claude-grep --usage                    # how agents are using the tool
 | `-p` | Search only user prompts | both |
 | `-r` | Search only AI responses | both |
 | `-a` | Search all projects | current dir |
+| `--include-automated` | Include automated Claude and Codex sessions | off |
 | `-l` | List sessions only | off |
 | `-n N` | Max results | 100 |
 | `-d N` | Max age in days | 7 |

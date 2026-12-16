@@ -93,7 +93,7 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 	liveCodex := make(map[string]*liveRollout)
 	codexProjects := make(map[string]bool)
 	var excludeFile string
-	for s := range codexSessions(searchPath, cutoff) {
+	for s := range codexSessions(searchPath, cutoff, opts.IncludeAutomated) {
 		if opts.ExcludeSelf && s.self {
 			excludeFile = s.path
 			continue
@@ -193,6 +193,7 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 					continue
 				}
 				codex := isCodexIndex(project)
+				automated := make(map[string]bool)
 				for _, entry := range idx.Entries {
 					if excludeFile != "" && entry.FilePath == excludeFile {
 						continue
@@ -203,6 +204,16 @@ func semanticSearch(query, searchPath string, opts SearchOpts) ([]Match, error) 
 					if !cutoff.IsZero() && entry.Timestamp != "" {
 						t, err := time.Parse("2006-01-02T15:04:05", entry.Timestamp)
 						if err == nil && t.Before(cutoff) {
+							continue
+						}
+					}
+					if !codex && !opts.IncludeAutomated {
+						worker, ok := automated[entry.FilePath]
+						if !ok {
+							worker = idx.Files[entry.FilePath].Automated || automatedClaude(entry.FilePath)
+							automated[entry.FilePath] = worker
+						}
+						if worker {
 							continue
 						}
 					}
